@@ -67,6 +67,7 @@ function showScreen(screenId) {
 
 function goHome() {
     stopAllScanners();
+    stopBoxFileWatch();
     showScreen('home');
     resetTransferState();
 }
@@ -428,6 +429,8 @@ function showBoxConnectScreen() {
     document.getElementById('box-file-input').value = '';
     state._pendingBoxIp = null;
     state.rawDeviceLogText = null;
+    stopBoxFileWatch();
+    updateFolderLinkUi();
 
     showScreen('scan-box');
 }
@@ -445,7 +448,7 @@ function boxUrl(ip) {
 }
 
 const DEFAULT_FALLBACK_MESSAGE = "Couldn't fetch automatically. Open the box's page to download its summary file, then choose it below.";
-const MIXED_CONTENT_MESSAGE = "This app runs over a secure connection (HTTPS) and your browser won't let it directly pull data from the box's plain (HTTP) address - that's a browser security rule, not a bug. Tap \"Open Box in Browser\" below to download its summary file yourself, then choose it here.";
+const MIXED_CONTENT_MESSAGE = "Box found. Tap \"Open Box\" to download its summary file - the app will pick it up automatically, or you can choose it yourself below.";
 
 function showBoxFallback(ip, message) {
     setBoxConnectStatus('');
@@ -497,6 +500,7 @@ async function connectToBox() {
 }
 
 async function finishBoxConnect(ip, text) {
+    stopBoxFileWatch();
     state.boxId = ip;
     state.boxType = 'WiFi';
     state.rawDeviceLogText = text;
@@ -511,22 +515,43 @@ function openBoxInBrowser() {
     const ip = document.getElementById('input-box-ip').value.trim();
     if (!ip) {
         alert('Enter the box IP address');
-        return;
+        return false;
     }
     state._pendingBoxIp = ip;
+    // No 'noopener' - the box page needs window.opener to hand its file back (see
+    // onBoxMessage). Must stay synchronous inside the tap, or it's blocked as a pop-up.
     window.open(boxUrl(ip), '_blank');
+    return true;
 }
 
-// Opens the box's page (which starts the download) and, in the same tap so the
-// browser still treats it as user-initiated, immediately opens the file picker -
-// a page can never read a download it triggered without the user choosing it,
-// so this collapses the two separate taps into one. The picker is triggered
-// first since it's the action that strictly needs a fresh user gesture; opening
-// the new tab right after shouldn't disturb it.
+// ===== AUTOMATIC CATCHING OF THE BOX FILE =====
+// A web page can never silently read the phone's Downloads, so there are two
+// automatic routes, with the manual file pick always kept as a backup:
+//   1. Box hands the file back: the box's page posts the CSV to this app with
+//      window.opener.postMessage (needs a small box firmware change - see README).
+//   2. Linked downloads folder: on browsers with the File System Access API
+//      (Chrome/Edge desktop; Chrome Android 132+ where Android lets the folder be
+//      picked), the user links the folder once and the app watches it for the new file.
+
+// Opens the box's page (which starts the download), then waits for the file to come
+// back automatically. The file picker is deliberately NOT opened in the same tap:
+// Chrome blocks window.open while a file chooser is active ("window.open blocked due
+// to active file chooser"), so the manual pick is its own button.
 function openBoxAndImport() {
-    document.getElementById('box-file-input').click();
-    openBoxInBrowser();
+    // Synchronous on purpose: awaiting anything first could lose the tap's
+    // user-gesture status and get the pop-up blocked
+    if (!openBoxInBrowser()) return;
+    startBoxFileWatch();
 }
+
+// When the user comes back from the box's tab and the file hasn't been caught,
+// point them at the manual button
+document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && boxWatch && state.currentScreen === 'scan-box') {
+        const label = document.getElementById('box-file-label');
+        if (label) label.classList.add('btn-attention');
+    }
+});
 
 function onBoxFileSelected(event) {
     const file = event.target.files[0];
@@ -536,6 +561,205 @@ function onBoxFileSelected(event) {
     const reader = new FileReader();
     reader.onload = () => finishBoxConnect(ip, reader.result);
     reader.readAsText(file);
+}
+
+// --- Route 1: the box's page posts its file back to this app ---
+window.addEventListener('message', (event) => {
+    const data = event.data;
+    if (!data || data.type !== 'pollen-box-log' || typeof data.csv !== 'string') return;
+    if (state.currentScreen !== 'scan-box' || !state._pendingBoxIp) return;
+
+    // Only accept it from the box we actually opened
+    let expectedOrigin;
+    try {
+        expectedOrigin = new URL(boxUrl(state._pendingBoxIp)).origin;
+    } catch (e) {
+        return;
+    }
+    if (event.origin !== expectedOrigin) {
+        console.log('Ignoring box message from unexpected origin:', event.origin);
+        return;
+    }
+
+    if (event.source && typeof event.source.postMessage === 'function') {
+        event.source.postMessage({ type: 'pollen-box-log-received' }, event.origin);
+    }
+    finishBoxConnect(state._pendingBoxIp, data.csv);
+});
+
+// --- Route 2: watch a linked downloads folder ---
+const BOX_FILE_EXTENSIONS = /\.(csv|txt|log)$/i;
+const BOX_WATCH_INTERVAL_MS = 1500;
+const BOX_WATCH_TIMEOUT_MS = 90000;
+const FOLDER_DB = 'pollen-sardi';
+const FOLDER_STORE = 'handles';
+const FOLDER_KEY = 'downloads-folder';
+
+let boxWatch = null;
+// Cached so the "Open Box" tap can decide without awaiting (kept fresh by updateFolderLinkUi)
+let downloadsFolderLinked = false;
+
+function folderPickerSupported() {
+    return 'showDirectoryPicker' in window;
+}
+
+function openFolderDb() {
+    return new Promise((resolve, reject) => {
+        const req = indexedDB.open(FOLDER_DB, 1);
+        req.onupgradeneeded = () => req.result.createObjectStore(FOLDER_STORE);
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+    });
+}
+
+async function folderDbRun(mode, fn) {
+    const db = await openFolderDb();
+    return new Promise((resolve, reject) => {
+        const tx = db.transaction(FOLDER_STORE, mode);
+        const req = fn(tx.objectStore(FOLDER_STORE));
+        tx.oncomplete = () => resolve(req.result);
+        tx.onerror = () => reject(tx.error);
+    });
+}
+
+async function getDownloadsFolder() {
+    if (!folderPickerSupported()) return null;
+    try {
+        return (await folderDbRun('readonly', s => s.get(FOLDER_KEY))) || null;
+    } catch (e) {
+        return null;
+    }
+}
+
+async function linkDownloadsFolder() {
+    if (!folderPickerSupported()) return;
+    try {
+        const handle = await window.showDirectoryPicker({ id: 'box-downloads', startIn: 'downloads', mode: 'read' });
+        await folderDbRun('readwrite', s => s.put(handle, FOLDER_KEY));
+        await updateFolderLinkUi();
+    } catch (err) {
+        if (err && err.name === 'AbortError') return; // user cancelled
+        console.log('Could not link folder:', err);
+        alert("Couldn't link that folder. On some Android phones the main Download folder can't be chosen - use \"Choose the file\" instead.");
+    }
+}
+
+async function unlinkDownloadsFolder() {
+    try {
+        await folderDbRun('readwrite', s => s.delete(FOLDER_KEY));
+    } catch (e) { /* nothing to unlink */ }
+    stopBoxFileWatch();
+    await updateFolderLinkUi();
+}
+
+async function updateFolderLinkUi() {
+    const wrap = document.getElementById('box-folder-link');
+    if (!wrap) return;
+    if (!folderPickerSupported()) {
+        downloadsFolderLinked = false;
+        wrap.style.display = 'none';
+        return;
+    }
+    const handle = await getDownloadsFolder();
+    downloadsFolderLinked = !!handle;
+    wrap.style.display = 'block';
+    document.getElementById('box-folder-status').textContent = handle
+        ? `Auto-detect on: watching folder "${handle.name}" for the box file.`
+        : 'Link your downloads folder once and the app will pick up the box file by itself.';
+    document.getElementById('btn-link-folder').style.display = handle ? 'none' : 'inline-flex';
+    document.getElementById('btn-unlink-folder').style.display = handle ? 'inline-flex' : 'none';
+}
+
+async function startBoxFileWatch() {
+    stopBoxFileWatch();
+    const ip = state._pendingBoxIp;
+    // Small allowance for phone/file-system clocks being slightly behind
+    const since = Date.now() - 5000;
+    const watch = { stopped: false, timer: null, lastSize: {} };
+    boxWatch = watch;
+
+    const folder = await getDownloadsFolder();
+    let canRead = false;
+    if (folder) {
+        try {
+            canRead = (await folder.queryPermission({ mode: 'read' })) === 'granted';
+        } catch (e) { /* treat as not granted */ }
+    }
+
+    document.getElementById('btn-grant-folder').style.display = (folder && !canRead) ? 'inline-flex' : 'none';
+    setBoxConnectStatus(folder && canRead
+        ? 'Waiting for the box file to download...'
+        : 'Waiting for the box to send its file... (or choose it below)');
+
+    const deadline = Date.now() + BOX_WATCH_TIMEOUT_MS;
+
+    const tick = async () => {
+        if (watch.stopped) return;
+        if (Date.now() > deadline) {
+            stopBoxFileWatch();
+            setBoxConnectStatus("Didn't detect the file automatically - choose it below.");
+            return;
+        }
+        if (folder && canRead) {
+            try {
+                const file = await findNewBoxFile(folder, since, watch);
+                if (file && !watch.stopped) {
+                    stopBoxFileWatch();
+                    finishBoxConnect(ip, await file.text());
+                    return;
+                }
+            } catch (err) {
+                console.log('Folder watch error:', err);
+            }
+        }
+        watch.timer = setTimeout(tick, BOX_WATCH_INTERVAL_MS);
+    };
+
+    // Lets the grant button resume the watch once permission is given
+    watch.grant = async () => {
+        try {
+            canRead = (await folder.requestPermission({ mode: 'read' })) === 'granted';
+        } catch (e) {
+            canRead = false;
+        }
+        document.getElementById('btn-grant-folder').style.display = canRead ? 'none' : 'inline-flex';
+        if (canRead) setBoxConnectStatus('Waiting for the box file to download...');
+    };
+
+    tick();
+}
+
+// Newest csv/txt/log file modified since the box page was opened, returned only once
+// its size has stayed the same across two checks (so a half-written download is skipped)
+async function findNewBoxFile(folder, since, watch) {
+    let newest = null;
+    for await (const entry of folder.values()) {
+        if (entry.kind !== 'file' || !BOX_FILE_EXTENSIONS.test(entry.name)) continue;
+        const file = await entry.getFile();
+        if (file.lastModified < since || file.size === 0) continue;
+        if (!newest || file.lastModified > newest.lastModified) newest = file;
+    }
+    if (!newest) return null;
+
+    const key = `${newest.name}:${newest.lastModified}`;
+    const stable = watch.lastSize[key] === newest.size;
+    watch.lastSize[key] = newest.size;
+    return stable ? newest : null;
+}
+
+function grantFolderAccess() {
+    if (boxWatch && boxWatch.grant) boxWatch.grant();
+}
+
+function stopBoxFileWatch() {
+    if (!boxWatch) return;
+    boxWatch.stopped = true;
+    clearTimeout(boxWatch.timer);
+    boxWatch = null;
+    const grantBtn = document.getElementById('btn-grant-folder');
+    if (grantBtn) grantBtn.style.display = 'none';
+    const label = document.getElementById('box-file-label');
+    if (label) label.classList.remove('btn-attention');
 }
 
 async function skipBoxConnect() {
