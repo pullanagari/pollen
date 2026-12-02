@@ -20,7 +20,7 @@
     <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
     
     <!-- CSS -->
-    <link rel="stylesheet" href="/pollen/css/styles.css?v=6">
+    <link rel="stylesheet" href="/pollen/css/styles.css?v=7">
     
     <!-- ONLY ONE SCANNER LIBRARY - Load BEFORE app.js -->
     <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
@@ -229,12 +229,27 @@
                 <div id="box-fallback" style="display:none;margin-top:16px;">
                     <p class="form-hint" id="box-fallback-message">Couldn't fetch automatically. Open the box's page to download its summary file, then choose it below.</p>
                     <button class="btn-secondary" onclick="openBoxAndImport()" style="width:100%;margin-bottom:8px;">
-                        Open Box &amp; Choose File
+                        Open Box &amp; Get File
                     </button>
-                    <p class="form-hint" style="margin-bottom:8px;">Opens the box's page (starts the download) and immediately asks you to pick the file - tap the newest one.</p>
-                    <label class="btn-text" style="display:flex;align-items:center;justify-content:center;width:100%;cursor:pointer;">
-                        Already downloaded it? Choose the file
-                        <input type="file" id="box-file-input" style="display:none;" onchange="onBoxFileSelected(event)">
+                    <p class="form-hint" style="margin-bottom:8px;">Opens the box's page (starts the download). The app picks up the file automatically when it can - otherwise come back and tap "Choose the file manually" (pick the newest one).</p>
+
+                    <button class="btn-text" id="btn-grant-folder" onclick="grantFolderAccess()" style="display:none;width:100%;justify-content:center;margin-bottom:8px;">
+                        Allow access to the downloads folder
+                    </button>
+
+                    <div id="box-folder-link" style="display:none;margin-bottom:8px;">
+                        <p class="form-hint" id="box-folder-status" style="margin-bottom:4px;"></p>
+                        <button class="btn-text" id="btn-link-folder" onclick="linkDownloadsFolder()" style="width:100%;justify-content:center;">
+                            📁 Link downloads folder (auto-detect)
+                        </button>
+                        <button class="btn-text" id="btn-unlink-folder" onclick="unlinkDownloadsFolder()" style="display:none;width:100%;justify-content:center;">
+                            Unlink folder
+                        </button>
+                    </div>
+
+                    <label class="btn-text" id="box-file-label" style="display:flex;align-items:center;justify-content:center;width:100%;cursor:pointer;">
+                        📄 Choose the file manually
+                        <input type="file" id="box-file-input" accept=".csv,.txt,.log,text/csv,text/plain" style="display:none;" onchange="onBoxFileSelected(event)">
                     </label>
                 </div>
 
@@ -485,6 +500,6 @@
     </div>
 
     <!-- Load app.js AFTER html5-qrcode -->
-    <script src="/pollen/js/app.js?v=16"></script>
+    <script src="/pollen/js/app.js?v=17"></script>
 </body>
 </html>
