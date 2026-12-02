@@ -1032,3 +1032,11 @@ body {
         background: rgba(15, 23, 42, 0.9);
     }
 }
+
+/* Manual "choose the file" button, highlighted when the user returns from the box's tab */
+.btn-attention {
+    border: 2px solid var(--color-primary, #2e7d32);
+    border-radius: var(--radius-md, 8px);
+    padding: 10px;
+    font-weight: 600;
+}
