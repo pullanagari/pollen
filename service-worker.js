@@ -1,5 +1,5 @@
 // Bump this whenever app files change, otherwise phones keep serving the cached old app.js
-const CACHE_NAME = 'pollen-sardi-v14';
+const CACHE_NAME = 'pollen-sardi-v15';
 
 // Barcode scanner library (iPhone/Safari/Firefox use it). Version-pinned, so it never
 // changes - cache it so scanning still works offline.
@@ -10,8 +10,8 @@ const urlsToCache = [
     '/pollen/',
     '/pollen/index.html',
     '/pollen/manifest.json',
-    '/pollen/css/styles.css?v=6',
-    '/pollen/js/app.js?v=16',
+    '/pollen/css/styles.css?v=7',
+    '/pollen/js/app.js?v=17',
     '/pollen/icons/icon-192.png',
     '/pollen/icons/icon-512.png'
 ];
